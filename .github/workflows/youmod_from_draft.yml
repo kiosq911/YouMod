@@ -1,0 +1,211 @@
+# YouMod（本家 Tonwalter888/YouMod）の build.yml と ipa.yml を 1 本にまとめた写し。
+# 違いは 3 つだけ:
+#   1. YouTube 本体の .ipa を URL ではなく、この fork の下書きリリース（tag_name = source_tag）から取る
+#   2. YouMod 本体（.deb）は、本家の nightly リリースから落とさず、この fork の元のプログラムからここで組み立てる
+#      （rootless 版だけ。本家の build.yml にある APT リポジトリの公開・タグ付けはしない）
+#   3. できた .ipa を下書きリリース（youmod-draft-<番号>）に置く
+# 一緒に入れる他の作者の tweak（YTUHD・RYD など）は本家 ipa.yml と同じく、各作者の配布物を落として使う。
+# 本家のワークフローは触らない（Sync fork でぶつからないようにするため）。
+name: Create YouMod app (from draft)
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_tag:
+        description: "tag_name of the draft release holding the decrypted YouTube IPA"
+        default: "ipa-src"
+        type: string
+      display_name:
+        description: "App Name"
+        default: "YouTube"
+        type: string
+      bundle_id:
+        description: "Bundle ID"
+        default: "com.google.ios.youtube"
+        type: string
+      ytuhd:
+        description: "Integrate YTUHD (NECESSARY ON PRE-A18 DEVICES!)"
+        default: true
+        type: boolean
+      ryd:
+        description: "Integrate Return-YouTube-Dislikes"
+        default: true
+        type: boolean
+      demc:
+        description: "Integrate DontEatMyContent"
+        default: true
+        type: boolean
+      ytweaks:
+        description: "Integrate YTweaks"
+        default: true
+        type: boolean
+      youslider:
+        description: "Integrate YouSlider"
+        default: true
+        type: boolean
+      gonerino:
+        description: "Integrate Gonerino"
+        default: true
+        type: boolean
+      ytshare:
+        description: "Integrate youtube-native-share"
+        default: true
+        type: boolean
+      volboost:
+        description: "Integrate VolumeBoostYT (Requires iOS 16+)"
+        default: true
+        type: boolean
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build YouMod and inject into YouTube IPA
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Checkout YouMod
+        uses: actions/checkout@v7
+        with:
+          path: YouMod
+
+      - name: Install dependencies
+        run: |
+          eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          brew install make ldid gnu-sed autoconf automake libtool pkg-config dpkg
+          echo "$(brew --prefix make)/libexec/gnubin" >> $GITHUB_PATH
+          echo "THEOS=${{ github.workspace }}/theos" >> $GITHUB_ENV
+
+      - name: Get Theos commit
+        run: |
+          echo "THEOS_COMMIT=$(git ls-remote https://github.com/roothide/theos HEAD | awk '{print substr($1,1,7)}')" >> $GITHUB_ENV
+
+      - name: Cache Theos
+        id: cache-theos
+        uses: actions/cache@v6
+        with:
+          path: theos
+          key: YouMod-16.5-SDK-${{ env.THEOS_COMMIT }}
+
+      - name: Setup Theos
+        if: ${{ steps.cache-theos.outputs.cache-hit != 'true' }}
+        uses: Randomblock1/theos-action@v1
+        with:
+          theos-src: 'https://github.com/roothide/theos'
+          theos-sdks: 'https://github.com/Tonwalter888/iOS-16.5-SDK'
+          theos-sdks-branch: 'main'
+
+      - name: Fix Theos od broken pipe issue
+        run: sed -i 's/od -c "$i" | head/od -c "$i" 2>\/dev\/null | head/g' "$THEOS/bin/convert_xml_plist.sh"
+
+      - name: Stamp version
+        run: |
+          cd YouMod
+          export VERSION="$(date -u +%Y.%-m.%-d)-fork${{ github.run_number }}"
+          export SHA=$(git rev-parse HEAD)
+          echo "VERSION=$VERSION" >> $GITHUB_ENV
+          perl -pi -e 's/^Version:.*/Version: $ENV{VERSION}/' control
+          perl -pi -e 's/(#define YouModVersion @")[^"]*/$1$ENV{VERSION}/; s/(#define YouModCommit @")[^"]*/$1$ENV{SHA}/' Files/Headers.h
+
+      - name: Build YouMod (rootless)
+        run: |
+          cd YouMod
+          make clean package DEBUG=0 FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
+          mv packages/*_iphoneos-arm64.deb ${{ github.workspace }}/youmod.deb
+          echo "YOUMOD_VERSION=$(dpkg-deb -f ${{ github.workspace }}/youmod.deb Version)" >> $GITHUB_ENV
+
+      - name: Download IPA from draft release
+        env:
+          SOURCE_TAG: ${{ inputs.source_tag }}
+        run: |
+          # 下書きリリースはタグで引けないので、一覧から tag_name で探す
+          asset_url=$(gh api "repos/${{ github.repository }}/releases?per_page=100" \
+            --jq "[.[] | select(.tag_name == \"$SOURCE_TAG\") | .assets[] | select(.name | endswith(\".ipa\"))][0].url")
+          if [ -z "$asset_url" ] || [ "$asset_url" = "null" ]; then
+            echo "::error::No .ipa found in release '$SOURCE_TAG'"
+            exit 1
+          fi
+          curl -sSL --fail -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" "$asset_url" -o youtube.ipa
+          file_type=$(file --mime-type -b youtube.ipa)
+          if [[ "$file_type" != "application/x-ios-app" && "$file_type" != "application/zip" ]]; then
+            echo "::error::Not a valid IPA. Detected type: $file_type."
+            exit 1
+          fi
+
+      - name: Get YouTube Version
+        run: |
+          unzip -q youtube.ipa -d ytextracted
+          echo "YT_VERSION=$(grep -A 1 '<key>CFBundleVersion</key>' ytextracted/Payload/YouTube.app/Info.plist | grep '<string>' | awk -F'[><]' '{print $3}')" >> $GITHUB_ENV
+
+      - name: Install cyan
+        run: |
+          pipx install https://github.com/asdfzxcvbn/pyzule-rw/archive/main.zip
+          pipx inject cyan Pillow
+
+      - name: Clone Open in YouTube (Safari Extension)
+        run: |
+          git clone --quiet -n --depth=1 --filter=tree:0 https://github.com/BillyCurtis/OpenYouTubeSafariExtension.git
+          cd OpenYouTubeSafariExtension
+          git sparse-checkout set --no-cone OpenYouTubeSafariExtension.appex
+          git checkout --quiet
+          mv *.appex ${{ github.workspace }}
+
+      - name: Download prebuilt tweaks
+        run: |
+          rel() { gh release download --repo "$1" --pattern "$2" --output "${{ github.workspace }}/$3"; }
+          apt() {
+            curl -fsSL "$1/Packages" | awk -v p="$2" '
+              /^Package:/ {pk=$2} /^Version:/ {v=$2} /^Architecture:/ {ar=$2}
+              /^Filename:/ && pk==p && ar=="iphoneos-arm64" {print v, $2}' | sort -V | tail -1 | cut -d' ' -f2 |
+              xargs -I{} curl -fsSL "$1/{}" -o "${{ github.workspace }}/$3"
+          }
+          ps() { apt https://poomsmart.github.io/repo "$@"; }
+          chariz() { apt https://repo.chariz.com "$@"; }
+          chariz com.ps.yougroupsettings ygs.deb
+          [ "${{ inputs.ryd }}" = true ] && chariz weeb.lillie.youtubedislikesreturn ryd.deb
+          ps com.ps.uncappedavplayer uncapavplayer.deb
+          [ "${{ inputs.ytuhd }}" = true ] && gh release download nightly --repo ZomkaDEV/YTUHD-builder --pattern '*_sideload.deb' --output ytuhd.deb
+          if [ "${{ inputs.youslider }}" = true ]; then
+            ps com.ps.youslider youslider.deb
+            curl -fsSL https://github.com/Tonwalter888/Tonwalter888.github.io/raw/refs/heads/main/debs/alderis.deb -o "${{ github.workspace }}/alderis.deb"
+          fi
+          [ "${{ inputs.demc }}" = true ] && rel therealFoxster/DontEatMyContent '*_iphoneos-arm64.deb' demc.deb
+          [ "${{ inputs.ytweaks }}" = true ] && rel fosterbarnes/YTweaks YTweaks-Rootless.deb ytweaks.deb
+          [ "${{ inputs.gonerino }}" = true ] && rel castdrian/Gonerino '*_iphoneos-arm64.deb' gonerino.deb
+          [ "${{ inputs.ytshare }}" = true ] && rel jkhsjdhjs/youtube-native-share '*_iphoneos-arm64.deb' ytnativeshare.deb
+          [ "${{ inputs.volboost }}" = true ] && rel irum0320/VolumeBoostYT '*_iphoneos-arm64.deb' volboostyt.deb
+          ls -l ${{ github.workspace }}/*.deb
+
+      - name: Inject Tweaks Into IPA
+        run: |
+          cyan -i youtube.ipa -o stage.ipa -uwef *.deb -n "${{ inputs.display_name }}" -b ${{ inputs.bundle_id }}
+
+      - name: Check Mach-O header room (compact if needed)
+        run: |
+          python3 YouMod/tools/machohdr.py check \
+            ytextracted/Payload/YouTube.app/YouTube \
+            stage.ipa \
+            "YouMod_${{ env.YT_VERSION }}_v${{ env.YOUMOD_VERSION }}.ipa"
+
+      - name: Remove App Store DRM leftovers (SC_Info)
+        run: |
+          ipa="YouMod_${{ env.YT_VERSION }}_v${{ env.YOUMOD_VERSION }}.ipa"
+          zip -d "$ipa" 'Payload/*.app/SC_Info/*' || [ $? -eq 12 ]
+          if unzip -Z1 "$ipa" | grep -qE '^Payload/[^/]+\.app/SC_Info/'; then
+            echo "::error::SC_Info is still in $ipa"
+            exit 1
+          fi
+
+      - name: Upload to GitHub Releases (draft)
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        with:
+          tag_name: youmod-draft-${{ github.run_number }}
+          name: YouMod_${{ env.YT_VERSION }}_v${{ env.YOUMOD_VERSION }} (draft ${{ github.run_number }})
+          files: YouMod_${{ env.YT_VERSION }}_v${{ env.YOUMOD_VERSION }}.ipa
+          draft: true
